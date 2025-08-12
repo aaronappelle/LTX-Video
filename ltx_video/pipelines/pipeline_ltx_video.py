@@ -1,5 +1,6 @@
 # Adapted from: https://github.com/huggingface/diffusers/blob/main/src/diffusers/pipelines/pixart_alpha/pipeline_pixart_alpha.py
 import copy
+import os
 import inspect
 import math
 import re
@@ -9,6 +10,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
+import matplotlib.pyplot as plt
+import numpy as np
+import imageio
+
 from diffusers.image_processor import VaeImageProcessor
 from diffusers.models import AutoencoderKL
 from diffusers.pipelines.pipeline_utils import DiffusionPipeline, ImagePipelineOutput
@@ -43,6 +48,7 @@ from ltx_video.models.autoencoders.vae_encode import (
     un_normalize_latents,
     normalize_latents,
 )
+from ltx_video.models.transformers.attention import AttnProcessor2_0
 
 
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
@@ -791,6 +797,10 @@ class LTXVideoPipeline(DiffusionPipeline):
         stochastic_sampling: bool = False,
         media_items: Optional[torch.Tensor] = None,
         tone_map_compression_ratio: float = 0.0,
+        visualize_denoising: bool = False,
+        visualize_interval: int = 10,
+        visualize_save_dir: Optional[str] = None,
+        visualize_layers: Optional[List[str]] = None,
         **kwargs,
     ) -> Union[ImagePipelineOutput, Tuple]:
         """
@@ -874,6 +884,12 @@ class LTXVideoPipeline(DiffusionPipeline):
                 The input media item used for image-to-image / video-to-video.
             tone_map_compression_ratio: compression ratio for tone mapping, defaults to 0.0.
                         If set to 0.0, no tone mapping is applied. If set to 1.0 - full compression is applied.
+            visualize_denoising (`bool`, *optional*, defaults to `False`):
+                If set to `True`, saves a compact grid of latent frames every `visualize_interval` steps.
+            visualize_interval (`int`, *optional*, defaults to `10`):
+                Interval (in denoising steps) at which to visualize/save latent grids.
+            visualize_save_dir (`str`, *optional*):
+                Directory to save visualizations. If `None`, uses `denoising_plots/` under CWD.
         Examples:
 
         Returns:
@@ -1113,6 +1129,16 @@ class LTXVideoPipeline(DiffusionPipeline):
 
         with self.progress_bar(total=num_inference_steps) as progress_bar:
             for i, t in enumerate(timesteps):
+                # --- MODIFIED: Control attention capture ---
+                is_viz_step = (
+                    visualize_denoising
+                    and (visualize_layers is not None)
+                    and (i % max(1, visualize_interval) == 0 or i == len(timesteps) - 1)
+                )
+
+                if is_viz_step:
+                    AttnProcessor2_0.begin_capture(layers_to_capture=visualize_layers)
+                # --- END MODIFICATION ---
                 do_classifier_free_guidance = guidance_scale[i] > 1.0
                 do_spatio_temporal_guidance = stg_scale[i] > 0
                 do_rescaling = rescaling_scale[i] != 1.0
@@ -1280,6 +1306,37 @@ class LTXVideoPipeline(DiffusionPipeline):
                     stochastic_sampling=stochastic_sampling,
                 )
 
+                if visualize_denoising and (
+                    i % max(1, visualize_interval) == 0 or i == len(timesteps) - 1
+                ):
+                    try:
+                        out_channels = (
+                            self.transformer.in_channels
+                            // math.prod(self.patchifier.patch_size)
+                        )
+                        base_dir = (
+                            visualize_save_dir
+                            if visualize_save_dir is not None
+                            else "denoising_plots"
+                        )
+                        pass_name = "pass1" if output_type == "latent" else "pass2"
+                        save_dir = os.path.join(base_dir, pass_name)
+                        os.makedirs(save_dir, exist_ok=True)
+                        self._plot_latents_grid(
+                            latents,
+                            num_cond_latents,
+                            latent_height,
+                            latent_width,
+                            out_channels,
+                            step_index=i,
+                            timestep_value=float(t),
+                            save_dir=save_dir,
+                            batch_index=0,
+                            video_fps=frame_rate,
+                        )
+                    except Exception as _:
+                        pass
+
                 # call the callback, if provided
                 if i == len(timesteps) - 1 or (
                     (i + 1) > num_warmup_steps and (i + 1) % self.scheduler.order == 0
@@ -1287,7 +1344,49 @@ class LTXVideoPipeline(DiffusionPipeline):
                     progress_bar.update()
 
                 if callback_on_step_end is not None:
-                    callback_on_step_end(self, i, t, {})
+                    # --- MODIFIED: Populate callback_kwargs ---
+                    callback_kwargs = {"latents": latents}
+                    if is_viz_step:
+                        self_maps, cross_maps = AttnProcessor2_0.get_maps()
+                        callback_kwargs["self_attention_maps"] = self_maps
+                        callback_kwargs["cross_attention_maps"] = cross_maps
+                        AttnProcessor2_0.end_capture()
+
+                    callback_on_step_end(self, i, t, callback_kwargs)
+                    # --- END MODIFICATION ---
+
+        # Always save a final latent plot right before VAE decode (regardless of interval)
+        if visualize_denoising:
+            try:
+                out_channels = (
+                    self.transformer.in_channels // math.prod(self.patchifier.patch_size)
+                )
+                base_dir = (
+                    visualize_save_dir if visualize_save_dir is not None else "denoising_plots"
+                )
+                pass_name = "pass1" if output_type == "latent" else "pass2"
+                save_dir = os.path.join(base_dir, pass_name)
+                os.makedirs(save_dir, exist_ok=True)
+
+                # Use a unique step index beyond the loop range to avoid name clashes
+                last_t = timesteps[-1]
+                if torch.is_tensor(last_t):
+                    last_t = float(last_t)
+
+                self._plot_latents_grid(
+                    latents,
+                    num_cond_latents,
+                    latent_height,
+                    latent_width,
+                    out_channels,
+                    step_index=len(timesteps),
+                    timestep_value=float(last_t),
+                    save_dir=save_dir,
+                    batch_index=0,
+                    video_fps=frame_rate,
+                )
+            except Exception:
+                pass
 
         if offload_to_cpu:
             self.transformer = self.transformer.cpu()
@@ -1344,6 +1443,93 @@ class LTXVideoPipeline(DiffusionPipeline):
             return (image,)
 
         return ImagePipelineOutput(images=image)
+
+    def _plot_latents_grid(
+        self,
+        latents_tokens: torch.Tensor,
+        num_cond_latents: int,
+        latent_height: int,
+        latent_width: int,
+        out_channels: int,
+        step_index: int,
+        timestep_value: float,
+        save_dir: str,
+        batch_index: int = 0,
+        video_fps: float = 8.0,
+    ) -> None:
+        tokens_wo_extra = latents_tokens[:, num_cond_latents:]
+        unpatch = self.patchifier.unpatchify(
+            latents=tokens_wo_extra,
+            output_height=latent_height,
+            output_width=latent_width,
+            out_channels=out_channels,
+        )
+
+        unpatch = unpatch.detach().to("cpu")
+        if batch_index >= unpatch.shape[0]:
+            batch_index = 0
+        lat = unpatch[batch_index]  # (c, f, h, w)
+        c, f, h, w = lat.shape
+
+        cols = int(math.ceil(math.sqrt(f)))
+        rows = int(math.ceil(f / cols))
+        fig, axes = plt.subplots(rows, cols, figsize=(cols * 2.0, rows * 2.0))
+        # Flatten axes to a simple list for easy indexing
+        if rows == 1 and cols == 1:
+            axes_list = [axes]
+        elif rows == 1:
+            axes_list = list(axes)
+        elif cols == 1:
+            axes_list = list(axes)
+        else:
+            axes_list = [ax for row in axes for ax in row]
+
+        video_frames: List[Any] = []
+        for fi in range(f):
+            ax = axes_list[fi]
+            frame = lat[:, fi]
+            img = frame.mean(0).float()
+            vmin = float(img.min())
+            vmax = float(img.max())
+            if vmax > vmin:
+                img = (img - vmin) / (vmax - vmin)
+            else:
+                img = img * 0
+            img_np = img.numpy()
+            ax.imshow(img_np, cmap="viridis", interpolation="nearest")
+            # Prepare RGB frame (H, W, 3) in uint8 for video using viridis colormap
+            try:
+                cm = plt.get_cmap("viridis")
+                colored = cm(np.clip(img_np, 0.0, 1.0))[..., :3]
+                frame_rgb_u8 = (colored * 255.0).astype(np.uint8)
+                video_frames.append(frame_rgb_u8)
+            except Exception:
+                pass
+            ax.set_title(f"f={fi}", fontsize=8)
+            ax.axis("off")
+
+        for k in range(f, rows * cols):
+            axes_list[k].axis("off")
+
+        fig.suptitle(f"Denoising step {step_index} (t={timestep_value:.4f})", fontsize=10)
+        fig.tight_layout(rect=[0, 0.03, 1, 0.95])
+        fname = os.path.join(save_dir, f"step_{step_index:04d}_t_{timestep_value:.4f}.png")
+        fig.savefig(fname, dpi=120)
+        print(f"Saved denoising plot to {fname}")
+        plt.close(fig)
+
+        # MP4 export removed in favor of GIF-only export
+
+        # Save an animated GIF using the same frames
+        try:
+            if len(video_frames) > 0:
+                gif_path = fname[:-4] + ".gif"
+                # duration per frame in seconds
+                frame_duration = 1.0 / max(1e-6, float(video_fps))
+                imageio.mimsave(gif_path, video_frames, duration=frame_duration, loop=0)
+                print(f"Saved denoising gif to {gif_path}")
+        except Exception:
+            pass
 
     def denoising_step(
         self,

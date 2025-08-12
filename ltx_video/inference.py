@@ -387,42 +387,54 @@ class InferenceConfig:
 
 
 def infer(config: InferenceConfig):
+    logger.info("Loading pipeline configuration...")
     pipeline_config = load_pipeline_config(config.pipeline_config)
+    logger.info("Pipeline configuration loaded.")
 
+    logger.info("Checking model path...")
     ltxv_model_name_or_path = pipeline_config["checkpoint_path"]
     if not os.path.isfile(ltxv_model_name_or_path):
+        logger.info("Downloading model from Hugging Face Hub...")
         ltxv_model_path = hf_hub_download(
             repo_id="Lightricks/LTX-Video",
             filename=ltxv_model_name_or_path,
             repo_type="model",
         )
     else:
+        logger.info("Model path exists.")
         ltxv_model_path = ltxv_model_name_or_path
 
+    logger.info("Checking spatial upscaler model path...")
     spatial_upscaler_model_name_or_path = pipeline_config.get(
         "spatial_upscaler_model_path"
     )
     if spatial_upscaler_model_name_or_path and not os.path.isfile(
         spatial_upscaler_model_name_or_path
     ):
+        logger.info("Downloading spatial upscaler model from Hugging Face Hub...")
         spatial_upscaler_model_path = hf_hub_download(
             repo_id="Lightricks/LTX-Video",
             filename=spatial_upscaler_model_name_or_path,
             repo_type="model",
         )
     else:
+        logger.info("Spatial upscaler model path exists.")
         spatial_upscaler_model_path = spatial_upscaler_model_name_or_path
 
+    logger.info("Validating conditioning arguments...")
     conditioning_media_paths = config.conditioning_media_paths
     conditioning_strengths = config.conditioning_strengths
     conditioning_start_frames = config.conditioning_start_frames
 
     # Validate conditioning arguments
     if conditioning_media_paths:
+        logger.info("Conditioning media paths provided.")
         # Use default strengths of 1.0
         if not conditioning_strengths:
+            logger.info("No conditioning strengths provided, using default of 1.0.")
             conditioning_strengths = [1.0] * len(conditioning_media_paths)
         if not conditioning_start_frames:
+            logger.error("Conditioning start frames must be provided.")
             raise ValueError(
                 "If `conditioning_media_paths` is provided, "
                 "`conditioning_start_frames` must also be provided"
@@ -430,17 +442,21 @@ def infer(config: InferenceConfig):
         if len(conditioning_media_paths) != len(conditioning_strengths) or len(
             conditioning_media_paths
         ) != len(conditioning_start_frames):
+            logger.error("Mismatch in lengths of conditioning parameters.")
             raise ValueError(
                 "`conditioning_media_paths`, `conditioning_strengths`, "
                 "and `conditioning_start_frames` must have the same length"
             )
         if any(s < 0 or s > 1 for s in conditioning_strengths):
+            logger.error("Invalid conditioning strengths.")
             raise ValueError("All conditioning strengths must be between 0 and 1")
         if any(f < 0 or f >= config.num_frames for f in conditioning_start_frames):
+            logger.error("Invalid conditioning start frames.")
             raise ValueError(
                 f"All conditioning start frames must be between 0 and {config.num_frames-1}"
             )
 
+    logger.info("Seeding everything...")
     seed_everething(config.seed)
     if config.offload_to_cpu and not torch.cuda.is_available():
         logger.warning(
@@ -450,6 +466,7 @@ def infer(config: InferenceConfig):
     else:
         offload_to_cpu = config.offload_to_cpu and get_total_gpu_memory() < 30
 
+    logger.info("Creating output directory...")
     output_dir = (
         Path(config.output_path)
         if config.output_path
@@ -457,6 +474,7 @@ def infer(config: InferenceConfig):
     )
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    logger.info("Adjusting dimensions...")
     # Adjust dimensions to be divisible by 32 and num_frames to be (N * 8 + 1)
     height_padded = ((config.height - 1) // 32 + 1) * 32
     width_padded = ((config.width - 1) // 32 + 1) * 32
@@ -470,8 +488,10 @@ def infer(config: InferenceConfig):
         f"Padded dimensions: {height_padded}x{width_padded}x{num_frames_padded}"
     )
 
+    logger.info("Getting device...")
     device = get_device()
 
+    logger.info("Checking prompt enhancement...")
     prompt_enhancement_words_threshold = pipeline_config[
         "prompt_enhancement_words_threshold"
     ]
@@ -487,6 +507,7 @@ def infer(config: InferenceConfig):
             f"Prompt has {prompt_word_count} words, which exceeds the threshold of {prompt_enhancement_words_threshold}. Prompt enhancement disabled."
         )
 
+    logger.info("Creating LTX video pipeline...")
     precision = pipeline_config["precision"]
     text_encoder_model_name_or_path = pipeline_config["text_encoder_model_name_or_path"]
     sampler = pipeline_config.get("sampler", None)
@@ -509,7 +530,9 @@ def infer(config: InferenceConfig):
     )
 
     if pipeline_config.get("pipeline_type", None) == "multi-scale":
+        logger.info("Multi-scale pipeline detected.")
         if not spatial_upscaler_model_path:
+            logger.error("Missing spatial upscaler model path.")
             raise ValueError(
                 "spatial upscaler model path is missing from pipeline config file and is required for multi-scale rendering"
             )
@@ -518,6 +541,7 @@ def infer(config: InferenceConfig):
         )
         pipeline = LTXMultiScalePipeline(pipeline, latent_upsampler=latent_upsampler)
 
+    logger.info("Preparing media item...")
     media_item = None
     if config.input_media_path:
         media_item = load_media_file(
@@ -528,6 +552,7 @@ def infer(config: InferenceConfig):
             padding=padding,
         )
 
+    logger.info("Preparing conditioning items...")
     conditioning_items = (
         prepare_conditioning(
             conditioning_media_paths=conditioning_media_paths,
@@ -543,6 +568,7 @@ def infer(config: InferenceConfig):
         else None
     )
 
+    logger.info("Setting spatiotemporal guidance mode...")
     stg_mode = pipeline_config.get("stg_mode", "attention_values")
     del pipeline_config["stg_mode"]
     if stg_mode.lower() == "stg_av" or stg_mode.lower() == "attention_values":
@@ -554,8 +580,10 @@ def infer(config: InferenceConfig):
     elif stg_mode.lower() == "stg_t" or stg_mode.lower() == "transformer_block":
         skip_layer_strategy = SkipLayerStrategy.TransformerBlock
     else:
+        logger.error(f"Invalid spatiotemporal guidance mode: {stg_mode}")
         raise ValueError(f"Invalid spatiotemporal guidance mode: {stg_mode}")
 
+    logger.info("Preparing input for the pipeline...")
     # Prepare input for the pipeline
     sample = {
         "prompt": config.prompt,
@@ -564,8 +592,10 @@ def infer(config: InferenceConfig):
         "negative_prompt_attention_mask": None,
     }
 
+    logger.info("Creating generator...")
     generator = torch.Generator(device=device).manual_seed(config.seed)
 
+    logger.info("Running pipeline...")
     images = pipeline(
         **pipeline_config,
         skip_layer_strategy=skip_layer_strategy,
@@ -588,6 +618,7 @@ def infer(config: InferenceConfig):
         enhance_prompt=enhance_prompt,
     ).images
 
+    logger.info("Cropping padded images...")
     # Crop the padded images to the desired resolution and number of frames
     (pad_left, pad_right, pad_top, pad_bottom) = padding
     pad_bottom = -pad_bottom
@@ -598,6 +629,7 @@ def infer(config: InferenceConfig):
         pad_right = images.shape[4]
     images = images[:, :, : config.num_frames, pad_top:pad_bottom, pad_left:pad_right]
 
+    logger.info("Saving output...")
     for i in range(images.shape[0]):
         # Gathering from B, C, F, H, W to C, F, H, W and then permuting to F, H, W, C
         video_np = images[i].permute(1, 2, 3, 0).cpu().float().numpy()
@@ -626,10 +658,31 @@ def infer(config: InferenceConfig):
                 dir=output_dir,
             )
 
-            # Write video
-            with imageio.get_writer(output_filename, fps=fps) as video:
-                for frame in video_np:
-                    video.append_data(frame)
+            # Write video (prefer FFMPEG, fall back gracefully)
+            writer_opened = False
+            last_error: Exception | None = None
+
+            writer_attempts = [
+                {"format": "FFMPEG", "codec": "libx264"},
+                {"format": "FFMPEG", "codec": "mpeg4"},
+                {"codec": "libx264"},  # PyAV plugin with explicit codec
+                {"codec": "mpeg4"},    # PyAV plugin with fallback codec
+                {},                       # Whatever default plugin decides
+            ]
+
+            for writer_kwargs in writer_attempts:
+                try:
+                    with imageio.get_writer(str(output_filename), fps=int(fps), **writer_kwargs) as video:
+                        for frame in video_np:
+                            video.append_data(frame)
+                    writer_opened = True
+                    break
+                except Exception as e:
+                    last_error = e
+                    continue
+
+            if not writer_opened:
+                raise RuntimeError(f"Failed to write video {output_filename}: {last_error}")
 
         logger.warning(f"Output saved to {output_filename}")
 

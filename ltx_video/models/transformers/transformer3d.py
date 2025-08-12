@@ -412,6 +412,16 @@ class Transformer3DModel(ModelMixin, ConfigMixin):
                 ) * -10000.0
                 encoder_attention_mask = encoder_attention_mask.unsqueeze(1)
 
+        # --- NEW: Assign unique IDs to attention processors ---
+        # This is done here to ensure IDs are set before the forward pass of the blocks.
+        for i, block in enumerate(self.transformer_blocks):
+            # hasattr check for backward compatibility if processor is not AttnProcessor2_0
+            if hasattr(block.attn1.processor, "instance_id"):
+                block.attn1.processor.instance_id = f"self_attn_layer_{i}"
+            if block.attn2 is not None and hasattr(block.attn2.processor, "instance_id"):
+                block.attn2.processor.instance_id = f"cross_attn_layer_{i}"
+        # --- END NEW ---
+
         # 1. Input
         hidden_states = self.patchify_proj(hidden_states)
 
