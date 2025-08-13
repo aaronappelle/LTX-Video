@@ -1,3 +1,51 @@
+# attention.py
+
+# =================================================================================
+# --- 1. ADD THESE IMPORTS AND THE PLOTTING FUNCTION AT THE TOP OF THE FILE ---
+# =================================================================================
+import matplotlib.pyplot as plt
+import os
+import numpy as np
+
+# --- Hardcoded Visualization Config ---
+# This is your control panel. Edit these values to select what to visualize.
+ENABLE_ATTENTION_VIS = True
+# Each layer has two attention blocks: self-attention (even index) and cross-attention (odd index).
+# To visualize Layer N's self-attention, use index N * 2.
+# To visualize Layer N's cross-attention, use index N * 2 + 1.
+BLOCK_INDEX_TO_VISUALIZE = 28  # Example: Visualize self-attention of Layer 14.
+HEAD_TO_VISUALIZE = 0          # Example: Visualize head 0.
+SAVE_DIR = "/hpc/home/aba41/diffusion/trajvid/outputs/attention_maps"
+# --- End Config ---
+
+# Global counter to track which attention block is being processed.
+ATTENTION_COUNTER = -1
+
+LAST_SELF_ATTN = None
+LAST_SELF_ATTN_COUNTER = None
+
+def plot_attention_map(attention_matrix: np.ndarray, save_path: str):
+    """Saves a visualization of an attention matrix to a file."""
+    directory = os.path.dirname(save_path)
+    if directory and not os.path.exists(directory):
+        os.makedirs(directory, exist_ok=True)
+    
+    fig, ax = plt.subplots(figsize=(10, 10))
+    im = ax.imshow(attention_matrix, cmap='viridis', interpolation='nearest')
+    fig.colorbar(im, ax=ax)
+    ax.set_title(os.path.basename(save_path).replace('.png', ''))
+    ax.set_xlabel("Key Tokens")
+    ax.set_ylabel("Query Tokens")
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150)
+    plt.close(fig)
+    print(f"Saved attention map to {save_path}")
+
+# =================================================================================
+# --- END OF ADDED CODE ---
+# =================================================================================
+
+
 import inspect
 from importlib import import_module
 from typing import Any, Dict, Optional, Tuple
@@ -208,6 +256,18 @@ class BasicTransformerBlock(nn.Module):
         skip_layer_mask: Optional[torch.Tensor] = None,
         skip_layer_strategy: Optional[SkipLayerStrategy] = None,
     ) -> torch.FloatTensor:
+        # =================================================================
+        # --- 2. ADD THIS GLOBAL COUNTER RESET AT THE START OF THE FORWARD PASS ---
+        # =================================================================
+        # This is a hack to reset the counter for each new inference.
+        # It assumes the first block (attn1) of the first layer will be called first.
+        # If this doesn't work perfectly, the counter will just keep incrementing,
+        # which is fine for a single run.
+        global ATTENTION_COUNTER
+        if self.attn1.only_cross_attention is False and ATTENTION_COUNTER > 500: # Heuristic to detect a new run
+             ATTENTION_COUNTER = -1
+        # =================================================================
+        
         if cross_attention_kwargs is not None:
             if cross_attention_kwargs.get("scale", None) is not None:
                 logger.warning(
@@ -816,6 +876,16 @@ class Attention(nn.Module):
             attention_scores = attention_scores.float()
 
         attention_probs = attention_scores.softmax(dim=-1)
+
+        # Cache head-averaged self-attention for downstream visualization in the pipeline
+        try:
+            if encoder_hidden_states is None:
+                # Only cache self-attention (shape [T, T] after head-mean)
+                A_mean = attention_probs[0].mean(0).detach().to("cpu")
+                import ltx_video.models.transformers.attention as attn_mod  # self-import safe
+                attn_mod.LAST_SELF_ATTN = A_mean
+        except Exception:
+            pass
         del attention_scores
 
         attention_probs = attention_probs.to(dtype)
@@ -932,11 +1002,13 @@ class Attention(nn.Module):
         return out
 
 
-class AttnProcessor2_0:
-    r"""
-    Processor for implementing scaled dot-product attention (enabled by default if you're using PyTorch 2.0).
-    """
+class AttnProcessor:
+    pass # No longer need this class definition
 
+# =================================================================================
+# --- 3. MODIFY AttnProcessor2_0 TO INCLUDE THE VISUALIZATION LOGIC ---
+# =================================================================================
+class AttnProcessor2_0:
     def __init__(self):
         pass
 
@@ -953,9 +1025,8 @@ class AttnProcessor2_0:
         *args,
         **kwargs,
     ) -> torch.FloatTensor:
-        if len(args) > 0 or kwargs.get("scale", None) is not None:
-            deprecation_message = "The `scale` argument is deprecated and will be ignored. Please remove it, as passing it will raise an error in the future. `scale` should directly be passed while calling the underlying pipeline component i.e., via `cross_attention_kwargs`."
-            deprecate("scale", "1.0.0", deprecation_message)
+        global ATTENTION_COUNTER
+        ATTENTION_COUNTER += 1
 
         residual = hidden_states
         if attn.spatial_norm is not None:
@@ -1020,6 +1091,29 @@ class AttnProcessor2_0:
         query = query.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
         key = key.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
         value = value.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
+
+        ##### BEGIN MODIFICATION: VISUALIZATION WITH QUERY SLICING #########
+        # If a slice of queries is provided (from pipeline), restrict manual attention computation
+        # to that slice to avoid OOM. This is only for visualization/caching; the main path below
+        # still uses fused SDPA on full sequences for the model output.
+        viz_q_slice = kwargs.get("viz_q_slice", None)
+        if viz_q_slice is not None and encoder_hidden_states is None:
+            try:
+                q_start, q_end = viz_q_slice
+                query_v = query[:, :, q_start:q_end, :]
+                attention_scores = torch.matmul(query_v, key.transpose(-1, -2)) * attn.scale
+                if attention_mask is not None:
+                    attention_scores = attention_scores + attention_mask.unsqueeze(1)
+                attention_probs = attention_scores.softmax(dim=-1)
+                with torch.no_grad():
+                    # Head-mean, cache rectangular map [Tq, Tk] on CPU
+                    A_mean = attention_probs[0].mean(0).detach().to("cpu")
+                    globals()['LAST_SELF_ATTN'] = A_mean
+                    globals()['LAST_SELF_ATTN_COUNTER'] = ATTENTION_COUNTER
+                del attention_scores, attention_probs
+            except Exception:
+                pass
+        ##### END MODIFICATION #########
 
         # the output of sdp = (batch, num_heads, seq_len, head_dim)
 
