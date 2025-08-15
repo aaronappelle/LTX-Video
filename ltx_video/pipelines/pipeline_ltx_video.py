@@ -1342,6 +1342,7 @@ class LTXVideoPipeline(DiffusionPipeline):
 
                         # Plot self-attention grids (head-averaged) aligned to the same latent grid
                         A = attn_mod.LAST_SELF_ATTN
+                        print(f"A.shape: {A.shape}")
                         if A is not None:
                             self._plot_self_attention_grid(
                                 A_mean=A,

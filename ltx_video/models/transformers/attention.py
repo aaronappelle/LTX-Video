@@ -77,6 +77,8 @@ except ImportError:
     # to the torch_xla lib on setup of container
     pass
 
+import ltx_video.models.transformers.attention as attn_mod
+
 # code adapted from  https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/attention.py
 
 logger = logging.get_logger(__name__)
@@ -583,6 +585,8 @@ class Attention(nn.Module):
             processor = AttnProcessor2_0()
         self.set_processor(processor)
 
+        # print(f"initialized attention processor")
+
     def set_use_tpu_flash_attention(self):
         r"""
         Function sets the flag in this object. The flag will enforce the usage of TPU attention kernel.
@@ -879,12 +883,13 @@ class Attention(nn.Module):
 
         # Cache head-averaged self-attention for downstream visualization in the pipeline
         try:
-            if encoder_hidden_states is None:
+            # if encoder_hidden_states is None:
                 # Only cache self-attention (shape [T, T] after head-mean)
-                A_mean = attention_probs[0].mean(0).detach().to("cpu")
-                import ltx_video.models.transformers.attention as attn_mod  # self-import safe
-                attn_mod.LAST_SELF_ATTN = A_mean
-        except Exception:
+            A_mean = attention_probs[0].mean(0).detach().to("cpu")
+            print(f"A_mean.shape: {A_mean.shape}")
+            attn_mod.LAST_SELF_ATTN = A_mean
+        except Exception as e:
+            print(f"Error caching self-attention: {e}")
             pass
         del attention_scores
 
@@ -1022,6 +1027,7 @@ class AttnProcessor2_0:
         temb: Optional[torch.FloatTensor] = None,
         skip_layer_mask: Optional[torch.FloatTensor] = None,
         skip_layer_strategy: Optional[SkipLayerStrategy] = None,
+        viz_q_slice: Optional[Tuple[int, int]] = None,
         *args,
         **kwargs,
     ) -> torch.FloatTensor:
@@ -1096,14 +1102,13 @@ class AttnProcessor2_0:
         # If a slice of queries is provided (from pipeline), restrict manual attention computation
         # to that slice to avoid OOM. This is only for visualization/caching; the main path below
         # still uses fused SDPA on full sequences for the model output.
-        viz_q_slice = kwargs.get("viz_q_slice", None)
         if viz_q_slice is not None and encoder_hidden_states is None:
             try:
                 q_start, q_end = viz_q_slice
                 query_v = query[:, :, q_start:q_end, :]
                 attention_scores = torch.matmul(query_v, key.transpose(-1, -2)) * attn.scale
-                if attention_mask is not None:
-                    attention_scores = attention_scores + attention_mask.unsqueeze(1)
+                # if attention_mask is not None:
+                #     attention_scores = attention_scores + attention_mask.unsqueeze(1)
                 attention_probs = attention_scores.softmax(dim=-1)
                 with torch.no_grad():
                     # Head-mean, cache rectangular map [Tq, Tk] on CPU
